@@ -1,0 +1,615 @@
+import 'package:extranet_app/app/common/widgets/app_button.dart';
+import 'package:extranet_app/app/di/app_dependencies.dart';
+import 'package:extranet_app/app/router/app_routes.dart';
+import 'package:extranet_app/app/theme/app_colors.dart';
+import 'package:extranet_app/app/theme/app_text_styles.dart';
+import 'package:extranet_app/core/auth/app_logout.dart';
+import 'package:extranet_app/features/QR_Scan/domain/entities/reservation.dart';
+import 'package:extranet_app/features/QR_Scan/domain/entities/resort_pass_inventory.dart';
+import 'package:extranet_app/features/QR_Scan/domain/failures/reservation_failure.dart';
+import 'package:extranet_app/features/QR_Scan/presentation/view/widgets/pass_ticket_card.dart';
+import 'package:extranet_app/features/pass_allocation/domain/repo/pass_allocation_repository.dart';
+import 'package:extranet_app/features/pass_allocation/presentation/bloc/bloc/pass_allocation_bloc.dart';
+import 'package:extranet_app/features/pass_allocation/presentation/bloc/bloc/pass_allocation_event.dart';
+import 'package:extranet_app/features/pass_allocation/presentation/bloc/bloc/pass_allocation_state.dart';
+import 'package:extranet_app/features/pass_allocation/presentation/view/widgets/allocation_seat_grid_card.dart';
+import 'package:extranet_app/features/pass_allocation/presentation/view/widgets/info_chip.dart';
+import 'package:extranet_app/features/pass_allocation/presentation/view/widgets/seat_item.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:go_router/go_router.dart';
+
+class PassAllocationMobileLayout extends StatefulWidget {
+  const PassAllocationMobileLayout({
+    super.key,
+    this.inventory,
+    this.reservationDate,
+    this.reservation,
+  });
+
+  final ResortPassInventory? inventory;
+  final String? reservationDate;
+  final Reservation? reservation;
+
+  @override
+  State<PassAllocationMobileLayout> createState() =>
+      _PassAllocationMobileLayoutState();
+}
+
+class _PassAllocationMobileLayoutState
+    extends State<PassAllocationMobileLayout> {
+  static const _allocatedColor = Color(0xFFB4542A);
+  static const _monthNames = <String>[
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  ResortPassInventory? _inventory;
+  int? _selectedPassId;
+  bool _isInventoryLoading = false;
+  bool _isCheckedInMode = false;
+  final Map<int, Set<int>> _selectedSeatIdsByPass = <int, Set<int>>{};
+  final Map<int, Map<int, String>> _selectedSeatLabelsByPass =
+      <int, Map<int, String>>{};
+  final Set<int> _checkedInPassIdsLocal = <int>{};
+  Set<int> _pendingCheckInPassIds = <int>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _inventory = widget.inventory;
+    _initializeSelection();
+  }
+
+  @override
+  void didUpdateWidget(covariant PassAllocationMobileLayout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.inventory != widget.inventory) {
+      _inventory = widget.inventory;
+    }
+    if (oldWidget.reservation != widget.reservation &&
+        _selectedPassId == null) {
+      _initializeSelection();
+    }
+  }
+
+  List<SeatItem> _buildSeatsFromInventory() {
+    final inventory = _inventory;
+    if (inventory == null) return const <SeatItem>[];
+    if (inventory.items.isNotEmpty) {
+      return inventory.items.map((item) {
+        final status = item.status.toUpperCase();
+        final color = status == 'AVAILABLE'
+            ? AppColors.passAllocationAvailable
+            : AppColors.passAllocationUnavailable;
+        return SeatItem(item.passCode, color, id: item.id);
+      }).toList();
+    }
+    return List<SeatItem>.generate(
+      inventory.count,
+      (index) => SeatItem('P${index + 1}', AppColors.passAllocationAvailable),
+    );
+  }
+
+  List<_PassGroup> _groupByPass(List<ReservationItem> items) {
+    final map = <int, _PassGroup>{};
+    for (final item in items) {
+      final existing = map[item.passId];
+      if (existing == null) {
+        map[item.passId] = _PassGroup(
+          passId: item.passId,
+          passName: item.passName,
+          passThumbnail: item.passThumbnail,
+          adultCount: _isAdult(item.guestType) ? item.quantity : 0,
+          childCount: _isChild(item.guestType) ? item.quantity : 0,
+        );
+      } else {
+        map[item.passId] = existing.copyWith(
+          adultCount:
+              existing.adultCount +
+              (_isAdult(item.guestType) ? item.quantity : 0),
+          childCount:
+              existing.childCount +
+              (_isChild(item.guestType) ? item.quantity : 0),
+        );
+      }
+    }
+    return map.values.toList();
+  }
+
+  bool _isAdult(String guestType) => guestType.toUpperCase() == 'ADULT';
+  bool _isChild(String guestType) => guestType.toUpperCase() == 'CHILD';
+
+  String _formatReservationDate(String? rawDate) {
+    if (rawDate == null || rawDate.trim().isEmpty) return '--';
+    final parsedDate = DateTime.tryParse(rawDate.trim());
+    if (parsedDate == null) return '--';
+    final month = _monthNames[parsedDate.month - 1];
+    final day = parsedDate.day.toString().padLeft(2, '0');
+    return '$month,$day,${parsedDate.year}';
+  }
+
+  List<String> _sortedSeatLabels(Set<String> labels) {
+    final sorted = labels.toList()
+      ..sort((a, b) {
+        final regExp = RegExp(r'^([A-Za-z]+)(\d+)$');
+        final aMatch = regExp.firstMatch(a);
+        final bMatch = regExp.firstMatch(b);
+        if (aMatch != null && bMatch != null) {
+          final letterCompare = aMatch.group(1)!.compareTo(bMatch.group(1)!);
+          if (letterCompare != 0) return letterCompare;
+          return int.parse(
+            aMatch.group(2)!,
+          ).compareTo(int.parse(bMatch.group(2)!));
+        }
+        return a.compareTo(b);
+      });
+    return sorted;
+  }
+
+  bool _isAllocatedInventory(ResortPassInventory? inventory) {
+    if (inventory == null) return false;
+    return inventory.items.any(
+      (item) => item.status.toUpperCase() == 'ALLOCATED',
+    );
+  }
+
+  bool _isPassCheckedIn(int passId) {
+    return (widget.reservation?.isCheckedInForPass(passId) ?? false) ||
+        _checkedInPassIdsLocal.contains(passId);
+  }
+
+  void _initializeSelection() {
+    final groupedItems = _groupByPass(widget.reservation?.items ?? const []);
+    if (groupedItems.isEmpty) return;
+    final firstPassId = groupedItems.first.passId;
+    _selectedPassId = firstPassId;
+    if (_inventory == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _onPassSelected(firstPassId);
+        }
+      });
+    }
+  }
+
+  Future<void> _onPassSelected(int passId) async {
+    setState(() {
+      _selectedPassId = passId;
+      _isInventoryLoading = true;
+    });
+
+    try {
+      final inventory = await AppDependencies.getResortPassesUseCase(passId);
+      if (!mounted) return;
+      setState(() {
+        _inventory = inventory;
+        _isInventoryLoading = false;
+        _isCheckedInMode =
+            _isAllocatedInventory(inventory) || _isPassCheckedIn(passId);
+      });
+    } on ReservationFailure catch (e) {
+      if (!mounted) return;
+      setState(() => _isInventoryLoading = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isInventoryLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load pass inventory: $e')),
+      );
+    }
+  }
+
+  void _submitCheckIn() {
+    final reservationId = widget.reservation?.id;
+    if (reservationId == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Reservation id not found')));
+      return;
+    }
+
+    final passes = _selectedSeatIdsByPass.entries
+        .where((entry) => entry.value.isNotEmpty)
+        .map(
+          (entry) => CheckInPassSelection(
+            passId: entry.key,
+            passInstanceIds: entry.value.toList()..sort(),
+          ),
+        )
+        .toList();
+
+    if (passes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Select at least one seat to check in')),
+      );
+      return;
+    }
+    _pendingCheckInPassIds = passes.map((e) => e.passId).toSet();
+
+    context.read<PassAllocationBloc>().add(
+      PassAllocationCheckInSubmitted(
+        reservationId: reservationId,
+        passes: passes,
+      ),
+    );
+  }
+
+  void _submitCheckout() {
+    final reservationId = widget.reservation?.id;
+    final reservation = widget.reservation;
+    if (reservationId == null || reservation == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Reservation id not found')));
+      return;
+    }
+
+    final passes = reservation.passes
+        .where((pass) => pass.passInstanceIds.isNotEmpty)
+        .map(
+          (pass) => CheckInPassSelection(
+            passId: pass.passId,
+            passInstanceIds: pass.passInstanceIds.toList()..sort(),
+          ),
+        )
+        .toList();
+
+    if (passes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No allocated passes to check out')),
+      );
+      return;
+    }
+
+    context.read<PassAllocationBloc>().add(
+      PassAllocationCheckoutSubmitted(
+        reservationId: reservationId,
+        passes: passes,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selectedColor = _isCheckedInMode
+        ? _allocatedColor
+        : AppColors.passAllocationSelected;
+    final isSubmitting =
+        context.watch<PassAllocationBloc>().state is PassAllocationSubmitting;
+    final currentPassId = _selectedPassId;
+    final baseSeats = _buildSeatsFromInventory();
+    final selectedSeatIds = currentPassId == null
+        ? <int>{}
+        : (_selectedSeatIdsByPass[currentPassId] ?? <int>{});
+    final availableSeatLabels = baseSeats
+        .where((seat) => seat.color == AppColors.passAllocationAvailable)
+        .map((seat) => seat.label)
+        .toSet();
+    final availableSeatById = {
+      for (final seat in baseSeats)
+        if (seat.id != null && seat.color == AppColors.passAllocationAvailable)
+          seat.id!: seat.label,
+    };
+    final seats = baseSeats
+        .map(
+          (seat) => selectedSeatIds.contains(seat.id)
+              ? SeatItem(
+                  seat.label,
+                  selectedColor,
+                  id: seat.id,
+                  icon: seat.icon,
+                )
+              : seat,
+        )
+        .toList();
+    final groupedItems = _groupByPass(widget.reservation?.items ?? const []);
+    final isCurrentPassCheckedIn = currentPassId != null
+        ? _isPassCheckedIn(currentPassId)
+        : false;
+    final availableSeatCount =
+        availableSeatLabels.length - selectedSeatIds.length;
+    final allocatedFromApi = currentPassId == null
+        ? const <String>[]
+        : (widget.reservation?.allocatedPassCodesForPass(currentPassId) ??
+              const <String>[]);
+    final selectedForCurrentPass = currentPassId == null
+        ? const <String>[]
+        : ((_selectedSeatLabelsByPass[currentPassId] ?? const <int, String>{})
+              .values
+              .toList());
+    final allAllocatedLabels = <String>{
+      ...allocatedFromApi,
+      ...selectedForCurrentPass,
+    };
+    final passesAllocatedText = allAllocatedLabels.isEmpty
+        ? ''
+        : _sortedSeatLabels(allAllocatedLabels).join(', ');
+    final confirmationNumber =
+        widget.reservation?.confirmationNumber.trim().isNotEmpty == true
+        ? widget.reservation!.confirmationNumber
+        : '--';
+    final reservationDate = _formatReservationDate(widget.reservationDate);
+
+    return BlocListener<PassAllocationBloc, PassAllocationState>(
+      listener: (context, state) {
+        if (state is PassAllocationSubmitSuccess &&
+            _pendingCheckInPassIds.isNotEmpty) {
+          setState(() {
+            _checkedInPassIdsLocal.addAll(_pendingCheckInPassIds);
+            if (currentPassId != null &&
+                _pendingCheckInPassIds.contains(currentPassId)) {
+              _isCheckedInMode = true;
+            }
+            _pendingCheckInPassIds = <int>{};
+          });
+        } else if (state is PassAllocationSubmitFailure) {
+          _pendingCheckInPassIds = <int>{};
+        }
+      },
+      child: Column(
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 0),
+              child: Column(
+                children: [
+                  Stack(
+                    children: [
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: IconButton(
+                          onPressed: () {
+                            if (context.canPop()) {
+                              context.pop();
+                            } else {
+                              context.go(AppRoutes.qrScan);
+                            }
+                          },
+                          icon: const Icon(
+                            Icons.arrow_back,
+                            color: AppColors.titleText,
+                          ),
+                        ),
+                      ),
+                      Center(
+                        child: Column(
+                          children: [
+                            Text(
+                              confirmationNumber,
+                              style: AppTextStyles.passcodeTextMobile,
+                              textAlign: TextAlign.center,
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Confirmation number',
+                              style: AppTextStyles.confirmationTitleTextMobile,
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  if (groupedItems.isNotEmpty)
+                    ...groupedItems.map(
+                      (item) => Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: PassTicketCard(
+                          title: item.passName,
+                          groupType:
+                              'Adults ${item.adultCount} & Child ${item.childCount}',
+                          titleFontSize: 20,
+                          groupFontSize: 9,
+                          totalPasses: item.totalPasses,
+                          passSuffix: '${item.childCount}',
+                          passThumbnailUrl: item.passThumbnail,
+                          passCheckedIn: _isPassCheckedIn(item.passId),
+                          checkedInBadgeFontSize: 7,
+                          checkedInBadgeHorizontalPadding: 8,
+                          checkedInBadgeVerticalPadding: 5,
+                          selected: _selectedPassId == item.passId,
+                          onTap: () => _onPassSelected(item.passId),
+                        ),
+                      ),
+                    )
+                  else
+                    PassTicketCard(
+                      title: 'Pool Day Pass',
+                      groupType: 'Available',
+                      titleFontSize: 20,
+                      groupFontSize: 9,
+                      totalPasses: seats.length,
+                      passSuffix: 'Seats',
+                      selected: false,
+                    ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      InfoChip(
+                        label: reservationDate,
+                        icon: Icons.calendar_today_outlined,
+                      ),
+                      const Spacer(),
+                      InfoChip(
+                        label: '$availableSeatCount seats left',
+                        iconAssetPath: 'assets/images/Vector (1).png',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  RichText(
+                    text: TextSpan(
+                      style: TextStyle(
+                        color: AppColors.confirmationTitleText,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w400,
+                      ),
+                      children: [
+                        const TextSpan(text: 'Passes allocated: '),
+                        TextSpan(
+                          text: passesAllocatedText,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 16,
+                            color: AppColors.confirmationTitleText,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      child: _isInventoryLoading
+                          ? const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 24),
+                              child: Center(child: CircularProgressIndicator()),
+                            )
+                          : AllocationSeatGridCard(
+                              seats: seats,
+                              gridCrossAxisSpacing: 15,
+                              gridMainAxisSpacing: 10,
+                              onSeatTap: (seat) {
+                                if (isCurrentPassCheckedIn) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('Checked-In already'),
+                                    ),
+                                  );
+                                  return;
+                                }
+
+                                final isSelectable =
+                                    availableSeatLabels.contains(seat.label) ||
+                                    selectedSeatIds.contains(seat.id);
+                                if (!isSelectable) return;
+                                if (currentPassId == null || seat.id == null) {
+                                  return;
+                                }
+                                setState(() {
+                                  final passSelectedIds = _selectedSeatIdsByPass
+                                      .putIfAbsent(
+                                        currentPassId,
+                                        () => <int>{},
+                                      );
+                                  final passSelectedLabels =
+                                      _selectedSeatLabelsByPass.putIfAbsent(
+                                        currentPassId,
+                                        () => <int, String>{},
+                                      );
+                                  if (passSelectedIds.contains(seat.id)) {
+                                    passSelectedIds.remove(seat.id);
+                                    passSelectedLabels.remove(seat.id);
+                                  } else {
+                                    final label =
+                                        availableSeatById[seat.id!] ??
+                                        seat.label;
+                                    passSelectedIds.add(seat.id!);
+                                    passSelectedLabels[seat.id!] = label;
+                                  }
+                                });
+                              },
+                              selectedSeatColor: selectedColor,
+                              selectedLegendLabel: _isCheckedInMode
+                                  ? 'Allocated'
+                                  : 'Selected',
+                            ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 22, 18, 0),
+            child: Column(
+              // mainAxisSize: MainAxisSize.min,
+              children: [
+                AppButton(
+                  label: _isCheckedInMode
+                      ? 'CHECK-OUT'
+                      : (isSubmitting ? 'CHECKING IN...' : 'CHECK-IN'),
+                  height: 58,
+                  icon: Icons.verified_rounded,
+                  textStyle: AppTextStyles.buttonTextMobile,
+                  borderRadius: 100,
+                  backgroundColor: AppColors.primaryButton,
+                  onPressed: _isCheckedInMode
+                      ? (isSubmitting ? null : _submitCheckout)
+                      : (isSubmitting ? null : _submitCheckIn),
+                ),
+                // const SizedBox(height: 16),
+                TextButton(
+                  onPressed: () => performAppLogout(context),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.titleText,
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(
+                    'Logout',
+                    style: AppTextStyles.confirmationTitleTextMobile.copyWith(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w500,
+                      color: AppColors.titleText,
+                      decoration: TextDecoration.underline,
+                      decorationColor: AppColors.titleText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PassGroup {
+  const _PassGroup({
+    required this.passId,
+    required this.passName,
+    this.passThumbnail,
+    required this.adultCount,
+    required this.childCount,
+  });
+
+  final int passId;
+  final String passName;
+  final String? passThumbnail;
+  final int adultCount;
+  final int childCount;
+
+  int get totalPasses => adultCount + childCount;
+
+  _PassGroup copyWith({
+    String? passThumbnail,
+    int? adultCount,
+    int? childCount,
+  }) {
+    return _PassGroup(
+      passId: passId,
+      passName: passName,
+      passThumbnail: passThumbnail ?? this.passThumbnail,
+      adultCount: adultCount ?? this.adultCount,
+      childCount: childCount ?? this.childCount,
+    );
+  }
+}
